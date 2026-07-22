@@ -1,0 +1,135 @@
+# Build-and-deploy for the p99demo fork branch. When a push to p99 changes one
+# of the three fork-owned services, this workflow builds that service's image
+# from its in-repo Dockerfile, pushes it to the Perfloop Artifact Registry as
+# p99demo-<service>:<commit-sha>, and rolls the matching Deployment in the
+# p99demo namespace of the Perfloop cluster.
+#
+# Auth is Workload Identity Federation to perfloop-public-prod (no long-lived
+# key). The identity (p99demo-fork-ci) can do exactly two things: write the
+# perfloop-images repo, and roll a p99demo Deployment via Connect Gateway. The
+# trust, roles, and namespace RBAC live in the perfloop monorepo
+# (deploy/cloud/terraform/p99demo.tf and deploy/cloud/k8s/overlays/p99demo).
+#
+# The performance chaos agent's commits land on p99 and trigger this workflow;
+# nothing here is aware of that -- it just builds and rolls whatever changed.
+name: p99 build and deploy
+
+on:
+  push:
+    branches: [p99]
+    paths:
+      - src/product-catalog/**
+      - src/checkout/**
+      - src/shipping/**
+      - .github/workflows/p99-build-deploy.yml
+
+permissions:
+  contents: read
+  id-token: write # required for WIF
+
+concurrency:
+  group: p99-build-deploy
+  cancel-in-progress: false
+
+env:
+  AR_IMAGE_PREFIX: us-central1-docker.pkg.dev/perfloop-public-prod/perfloop-images
+  GCP_PROJECT: perfloop-public-prod
+  FLEET_MEMBERSHIP: perfloop
+  FLEET_LOCATION: us-central1
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          # Full history so the push range can be diffed for changed services.
+          fetch-depth: 0
+
+      - name: Determine changed services
+        id: changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          before='${{ github.event.before }}'
+          after='${{ github.sha }}'
+          # A new branch (or a missing base commit) has no diffable range: build
+          # all three. Otherwise diff the push range per service directory.
+          if [ -z "$before" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            before=""
+          fi
+          changed=""
+          for svc in product-catalog checkout shipping; do
+            if [ -z "$before" ] || ! git diff --quiet "$before" "$after" -- "src/${svc}/"; then
+              changed="${changed} ${svc}"
+            fi
+          done
+          changed="$(echo ${changed} | xargs || true)"
+          echo "services=${changed}" >> "$GITHUB_OUTPUT"
+          echo "Changed services: ${changed:-<none>}"
+
+      - id: auth
+        if: steps.changed.outputs.services != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: projects/${{ vars.GCP_PROJECT_NUMBER }}/locations/global/workloadIdentityPools/github/providers/github-actions-fork
+          service_account: p99demo-fork-ci@perfloop-public-prod.iam.gserviceaccount.com
+
+      - if: steps.changed.outputs.services != ''
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+
+      - name: Configure docker for Artifact Registry
+        if: steps.changed.outputs.services != ''
+        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+
+      - name: Build and push changed images
+        if: steps.changed.outputs.services != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha='${{ github.sha }}'
+          for svc in ${{ steps.changed.outputs.services }}; do
+            image="${AR_IMAGE_PREFIX}/p99demo-${svc}:${sha}"
+            echo "::group::build ${image}"
+            # The service Dockerfiles COPY from the repo root, so the build
+            # context is the repo root and the Dockerfile is addressed by path.
+            docker build -f "src/${svc}/Dockerfile" -t "${image}" .
+            docker push "${image}"
+            echo "::endgroup::"
+          done
+
+      - name: Install kubectl and gke-gcloud-auth-plugin
+        if: steps.changed.outputs.services != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gcloud components install kubectl gke-gcloud-auth-plugin --quiet; then
+              exit 0
+            fi
+            echo "install attempt ${attempt}/3 failed"
+            sleep $((attempt * 5))
+          done
+          echo "kubectl/gke-gcloud-auth-plugin install failed after 3 attempts"
+          exit 1
+
+      - name: Get GKE credentials via Connect Gateway
+        if: steps.changed.outputs.services != ''
+        run: gcloud container fleet memberships get-credentials "${FLEET_MEMBERSHIP}" --location="${FLEET_LOCATION}" --project="${GCP_PROJECT}"
+
+      - name: Roll changed Deployments
+        if: steps.changed.outputs.services != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha='${{ github.sha }}'
+          for svc in ${{ steps.changed.outputs.services }}; do
+            image="${AR_IMAGE_PREFIX}/p99demo-${svc}:${sha}"
+            # The container name matches the service name in the p99demo base
+            # manifests. set image + set env each patch the Deployment; the
+            # version stamp lets telemetry attribute latency to this commit.
+            kubectl -n p99demo set image "deploy/${svc}" "${svc}=${image}"
+            kubectl -n p99demo set env "deploy/${svc}" \
+              "OTEL_RESOURCE_ATTRIBUTES=service.name=${svc},service.namespace=opentelemetry-demo,service.version=${sha}"
+            kubectl -n p99demo rollout status "deploy/${svc}" --timeout=180s
+          done
